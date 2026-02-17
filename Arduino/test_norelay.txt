@@ -1,0 +1,428 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <esp_sleep.h>
+#include <math.h>
+
+#include "batt.h"
+#include "bme.h"
+#include "sgp.h"
+#include "pm.h"
+#include "display.h"
+
+/************** USER CONFIG **************/
+#define WIFI_SSID       "CPE_DEPT"
+#define WIFI_PASS       "AdUcp3@2024"
+
+#define DEVICE_ID       "device-node-002"
+#define SERVER_URL      "http://192.168.217.134:3000/api/data"
+
+#define SEND_INTERVAL_MS 600000ULL   // deep sleep interval (10 min)
+#define WARMUP_MS         30000UL    // sensor stabilize window (30s)
+
+// Pins
+#define I2C_SDA        21
+#define I2C_SCL        22
+#define PM_RX_PIN      16
+#define PM_TX_PIN      17
+#define BATT_ADC_PIN   35
+
+// DIP mode pins (EXTERNAL PULL-DOWN resistors)
+// OFF -> LOW (0), ON -> HIGH (1)
+#define MODE_PIN0      14   // bit0 (LSB)
+#define MODE_PIN1      27   // bit1 (MSB)
+
+// Mode 00 local test interval
+#define TEST_INTERVAL_MS 1000UL
+/*****************************************/
+
+// -------- MODE definition --------
+enum RunMode : uint8_t {
+  MODE_00_TEST_LOCAL_NO_WIFI_NO_SEND_NO_SLEEP = 0, // 00
+  MODE_01_DEPLOY_OLED_ON_SLEEP_SEND_DB        = 1, // 01
+  MODE_10_DEPLOY_OLED_OFF_SLEEP_SEND_DB       = 2, // 10
+  MODE_11_DEPLOY_OLED_OFF_SLEEP_NO_SEND       = 3  // 11
+};
+
+RunMode g_mode = MODE_00_TEST_LOCAL_NO_WIFI_NO_SEND_NO_SLEEP;
+
+// runtime flags
+bool g_oled_enabled  = true;
+bool g_send_enabled  = false;
+bool g_sleep_enabled = false;
+
+// health flags
+bool bme_ok = false;
+bool sgp_ok = false;
+bool pm_ok  = false;
+
+// cached readings
+float    g_batt_v     = 0.0f;
+int      g_batt_pct   = 0;
+
+float    g_temp_c     = NAN;
+float    g_hum_pct    = NAN;
+float    g_press_hpa  = NAN;
+
+uint16_t g_eco2_ppm   = 0;
+uint16_t g_tvoc_ppb   = 0;
+
+float    g_pm25_ugm3  = -1.0f;
+
+
+// ---------- WiFi helpers ----------
+bool wifi_is_ok() {
+  return (WiFi.status() == WL_CONNECTED);
+}
+
+void connectWifiBlocking() {
+  if (wifi_is_ok()) return;
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+
+  Serial.print("[WiFi] Connecting");
+  uint32_t t0 = millis();
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+    if (millis() - t0 > 30000) { // timeout safeguard
+      Serial.println("\n[WiFi] Connect timeout");
+      return;
+    }
+  }
+  Serial.println(" connected!");
+  Serial.print("[WiFi] IP: ");
+  Serial.println(WiFi.localIP());
+}
+
+void forceWifiOff() {
+  WiFi.disconnect(true, true);
+  WiFi.mode(WIFI_OFF);
+  delay(50);
+}
+
+void shutdownWifiRadio() {
+  if (wifi_is_ok()) {
+    WiFi.disconnect(true, true);
+  }
+  WiFi.mode(WIFI_OFF);
+}
+
+
+// ---------- DIP read (external pulldown) ----------
+RunMode readModeFromDip() {
+  pinMode(MODE_PIN0, INPUT);   // external pulldown
+  pinMode(MODE_PIN1, INPUT);   // external pulldown
+  delay(5);
+
+  int b0 = (digitalRead(MODE_PIN0) == HIGH) ? 1 : 0;
+  int b1 = (digitalRead(MODE_PIN1) == HIGH) ? 1 : 0;
+
+  uint8_t modeBits = (uint8_t)((b1 << 1) | b0);
+
+  // debug prints so you can confirm the switch states
+  Serial.print("[DIP] b1=");
+  Serial.print(b1);
+  Serial.print(" b0=");
+  Serial.print(b0);
+  Serial.print(" -> mode=");
+  Serial.println(modeBits);
+
+  return (RunMode)modeBits;
+}
+
+const char* modeToString(RunMode m) {
+  switch (m) {
+    case MODE_00_TEST_LOCAL_NO_WIFI_NO_SEND_NO_SLEEP: return "00 TEST: local only, no WiFi, no send, no sleep";
+    case MODE_01_DEPLOY_OLED_ON_SLEEP_SEND_DB:        return "01 DEPLOY: OLED ON, send, deep sleep";
+    case MODE_10_DEPLOY_OLED_OFF_SLEEP_SEND_DB:       return "10 DEPLOY: OLED OFF, send, deep sleep";
+    case MODE_11_DEPLOY_OLED_OFF_SLEEP_NO_SEND:       return "11 DEPLOY: OLED OFF, NO send, deep sleep";
+    default: return "UNKNOWN";
+  }
+}
+
+void applyModeFlags(RunMode m) {
+  g_mode = m;
+
+  switch (m) {
+    case MODE_00_TEST_LOCAL_NO_WIFI_NO_SEND_NO_SLEEP:
+      g_oled_enabled  = true;    // set false if you want serial-only
+      g_send_enabled  = false;   // IMPORTANT: never send
+      g_sleep_enabled = false;   // IMPORTANT: never sleep
+      break;
+
+    case MODE_01_DEPLOY_OLED_ON_SLEEP_SEND_DB:
+      g_oled_enabled  = true;
+      g_send_enabled  = true;
+      g_sleep_enabled = true;
+      break;
+
+    case MODE_10_DEPLOY_OLED_OFF_SLEEP_SEND_DB:
+      g_oled_enabled  = false;
+      g_send_enabled  = true;
+      g_sleep_enabled = true;
+      break;
+
+    case MODE_11_DEPLOY_OLED_OFF_SLEEP_NO_SEND:
+      g_oled_enabled  = false;
+      g_send_enabled  = false;
+      g_sleep_enabled = true;
+      break;
+  }
+}
+
+
+// ---------- Sensor read ----------
+void readSensorsOnce() {
+  g_batt_v   = batt_read_voltage();
+  g_batt_pct = batt_percent(g_batt_v);
+
+  if (bme_ok) {
+    float T, RH, P;
+    if (bme_read(T, RH, P)) {
+      g_temp_c     = T;
+      g_hum_pct    = RH;
+      g_press_hpa  = P;
+    } else {
+      g_temp_c = NAN; g_hum_pct = NAN; g_press_hpa = NAN;
+    }
+  } else {
+    g_temp_c = NAN; g_hum_pct = NAN; g_press_hpa = NAN;
+  }
+
+  if (sgp_ok) {
+    uint16_t eco2, tvoc;
+    if (sgp_read(eco2, tvoc, g_temp_c, g_hum_pct)) {
+      g_eco2_ppm = eco2;
+      g_tvoc_ppb = tvoc;
+    } else {
+      g_eco2_ppm = 0; g_tvoc_ppb = 0;
+    }
+  } else {
+    g_eco2_ppm = 0; g_tvoc_ppb = 0;
+  }
+
+  if (pm_ok) {
+    float pm25_val;
+    if (pm_read(pm25_val)) g_pm25_ugm3 = pm25_val;
+    else g_pm25_ugm3 = -1.0f;
+  } else {
+    g_pm25_ugm3 = -1.0f;
+  }
+}
+
+
+// ---------- OLED (runtime guard) ----------
+void oledInitIfEnabled() {
+  if (!g_oled_enabled) return;
+
+  if (display_init()) Serial.println("[OLED] init OK");
+  else Serial.println("[OLED] init FAILED (oled enabled)");
+}
+
+void oledUpdateIfEnabled() {
+  if (!g_oled_enabled) return;
+
+  display_update(
+    g_batt_pct, g_batt_v,
+    g_temp_c, g_hum_pct, g_press_hpa,
+    g_eco2_ppm, g_tvoc_ppb,
+    g_pm25_ugm3,
+    wifi_is_ok()
+  );
+}
+
+
+// ---------- JSON ----------
+String buildPayloadJSON() {
+  String json = "{";
+
+  json += "\"device_id\":\"" + String(DEVICE_ID) + "\",";
+  json += "\"battery_pct\":" + String(g_batt_pct) + ",";
+  json += "\"battery_v\":"   + String(g_batt_v, 2) + ",";
+
+  if (!isnan(g_temp_c))    json += "\"temperature_c\":" + String(g_temp_c, 2) + ","; else json += "\"temperature_c\":null,";
+  if (!isnan(g_hum_pct))   json += "\"humidity_pct\":"  + String(g_hum_pct, 2) + ","; else json += "\"humidity_pct\":null,";
+  if (!isnan(g_press_hpa)) json += "\"pressure_hpa\":"  + String(g_press_hpa, 2) + ","; else json += "\"pressure_hpa\":null,";
+
+  json += "\"eco2_ppm\":" + String(g_eco2_ppm) + ",";
+  json += "\"tvoc_ppb\":" + String(g_tvoc_ppb) + ",";
+
+  if (g_pm25_ugm3 >= 0.0f) json += "\"pm25_ugm3\":" + String(g_pm25_ugm3, 2);
+  else                    json += "\"pm25_ugm3\":null";
+
+  json += "}";
+  return json;
+}
+
+
+// ---------- HTTP send ----------
+bool trySendOnce(const String& payload) {
+  if (!wifi_is_ok()) return false;
+
+  HTTPClient http;
+  http.begin(SERVER_URL);
+  http.addHeader("Content-Type", "application/json");
+
+  Serial.println("[HTTP] Sending payload:");
+  Serial.println(payload);
+
+  int code = http.POST(payload);
+
+  Serial.print("[HTTP] Response code: ");
+  Serial.println(code);
+
+  String resp = http.getString();
+  Serial.print("[HTTP] Response body: ");
+  Serial.println(resp);
+
+  http.end();
+
+  return (code == 200);
+}
+
+void sendUntilAck() {
+  String payload = buildPayloadJSON();
+
+  while (true) {
+    bool ok = trySendOnce(payload);
+    oledUpdateIfEnabled();
+
+    if (ok) {
+      Serial.println("[NET] Server ACKed (200).");
+      break;
+    }
+
+    Serial.println("[NET] No ACK yet, retrying...");
+    delay(3000);
+
+    if (!wifi_is_ok()) connectWifiBlocking();
+  }
+}
+
+
+// ---------- Deep sleep ----------
+void deepSleepNow() {
+  Serial.println("[POWER] Deep sleep start");
+  shutdownWifiRadio();
+
+  uint64_t us = SEND_INTERVAL_MS * 1000ULL;
+  esp_sleep_enable_timer_wakeup(us);
+  esp_deep_sleep_start();
+}
+
+
+// ---------- MODE 00: local loop ----------
+void runMode00_LocalLoop() {
+  Serial.println("[MODE00] Local test: NO WiFi, NO send, NO sleep. Print every 1s.");
+  forceWifiOff(); // HARD OFF
+
+  while (true) {
+    readSensorsOnce();
+    oledUpdateIfEnabled(); // optional
+
+    // ONLY sensor JSON
+    Serial.println(buildPayloadJSON());
+    delay(TEST_INTERVAL_MS);
+  }
+}
+
+
+// ---------- Deploy duty-cycle ----------
+void runDeployCycleOnce() {
+  // If sending is enabled, connect WiFi
+  if (g_send_enabled) {
+    Serial.println("[NET] Connecting WiFi...");
+    connectWifiBlocking();
+  } else {
+    Serial.println("[NET] Send disabled; keeping WiFi OFF.");
+    forceWifiOff();
+  }
+
+  // Warmup
+  Serial.println("[WARMUP] Stabilizing sensors...");
+  unsigned long t0 = millis();
+  while (millis() - t0 < WARMUP_MS) {
+    readSensorsOnce();
+    oledUpdateIfEnabled();
+    delay(5000);
+  }
+
+  // Final snapshot
+  Serial.println("[READ] Final sensor snapshot...");
+  readSensorsOnce();
+  oledUpdateIfEnabled();
+
+  // Send decision
+  if (g_send_enabled) {
+    Serial.println("[SEND] Sending to server (retry until 200)...");
+    sendUntilAck();
+    Serial.println("[DONE] ACK received.");
+  } else {
+    Serial.println("[SEND] Skipped (Mode 11). Printing payload only:");
+    Serial.println(buildPayloadJSON());
+  }
+
+  // Sleep decision
+  if (g_sleep_enabled) {
+    Serial.println("[DONE] Sleeping now.");
+    delay(500);
+    deepSleepNow();
+  } else {
+    Serial.println("[DONE] Sleep disabled (should not happen in deploy).");
+  }
+}
+
+
+// ---------- setup ----------
+void setup() {
+  Serial.begin(115200);
+  delay(200);
+
+  // I2C
+  Wire.begin(I2C_SDA, I2C_SCL);
+
+  // Battery init
+  batt_init(BATT_ADC_PIN, 68000.0f, 15000.0f, 6.60f, 8.40f);
+
+  // Read DIP mode early
+  RunMode m = readModeFromDip();
+  applyModeFlags(m);
+
+  Serial.print("[MODE] ");
+  Serial.println(modeToString(m));
+
+  Serial.print("[FLAGS] oled=");
+  Serial.print(g_oled_enabled);
+  Serial.print(" send=");
+  Serial.print(g_send_enabled);
+  Serial.print(" sleep=");
+  Serial.println(g_sleep_enabled);
+
+  // Init sensors
+  bme_ok = bme_init();
+  Serial.println(bme_ok ? "[BME280] init OK" : "[BME280] init FAILED / not present");
+
+  sgp_ok = sgp_init();
+  Serial.println(sgp_ok ? "[SGP30] init OK" : "[SGP30] init FAILED / not present");
+
+  pm_ok = pm_init(Serial2, PM_RX_PIN, PM_TX_PIN);
+  Serial.println(pm_ok ? "[PM2.5] init OK" : "[PM2.5] init FAILED / not present");
+
+  // OLED init only if enabled
+  oledInitIfEnabled();
+
+  // Run by mode
+  if (g_mode == MODE_00_TEST_LOCAL_NO_WIFI_NO_SEND_NO_SLEEP) {
+    runMode00_LocalLoop();      // never returns
+  } else {
+    runDeployCycleOnce();       // deep sleep in deploy modes
+  }
+}
+
+void loop() {
+  // should not be reached
+  deepSleepNow();
+}

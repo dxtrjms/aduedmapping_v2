@@ -12,7 +12,22 @@ CREATE TABLE IF NOT EXISTS canvases (
   name VARCHAR(128) NOT NULL,
   width DOUBLE NOT NULL DEFAULT 170,
   height DOUBLE NOT NULL DEFAULT 220,
+  floor_order INT NOT NULL DEFAULT 0,
+  floor_height DOUBLE NOT NULL DEFAULT 3.3,
+  wall_height DOUBLE NOT NULL DEFAULT 3.0,
+  slab_thickness DOUBLE NOT NULL DEFAULT 0.3,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS rooms (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  canvas_id INT NOT NULL,
+  name VARCHAR(128) NOT NULL,
+  color VARCHAR(32) DEFAULT '#3b82f6',
+  boundary JSON NOT NULL,
+  area DOUBLE NULL,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY (canvas_id) REFERENCES canvases(id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS nodes (
@@ -25,9 +40,11 @@ CREATE TABLE IF NOT EXISTS nodes (
   coverage_radius DOUBLE NOT NULL DEFAULT 15.0,
   point_size DOUBLE NOT NULL DEFAULT 6,
   canvas_id INT NULL,
+  room_id INT NULL,
   is_active TINYINT(1) NOT NULL DEFAULT 1,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-  CONSTRAINT fk_nodes_canvas FOREIGN KEY (canvas_id) REFERENCES canvases(id) ON DELETE SET NULL
+  CONSTRAINT fk_nodes_canvas FOREIGN KEY (canvas_id) REFERENCES canvases(id) ON DELETE SET NULL,
+  CONSTRAINT fk_nodes_room FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE SET NULL
 );
 
 CREATE TABLE IF NOT EXISTS readings (
@@ -55,12 +72,30 @@ CREATE TABLE IF NOT EXISTS readings (
 CREATE TABLE IF NOT EXISTS walls (
   id INT AUTO_INCREMENT PRIMARY KEY,
   canvas_id INT NOT NULL DEFAULT 1,
-  x1 DOUBLE NOT NULL,
-  y1 DOUBLE NOT NULL,
-  x2 DOUBLE NOT NULL,
-  y2 DOUBLE NOT NULL,
+  type VARCHAR(20) NOT NULL DEFAULT 'line',
+  x1 DOUBLE DEFAULT NULL,
+  y1 DOUBLE DEFAULT NULL,
+  x2 DOUBLE DEFAULT NULL,
+  y2 DOUBLE DEFAULT NULL,
+  points JSON DEFAULT NULL,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT fk_walls_canvas FOREIGN KEY (canvas_id) REFERENCES canvases(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS building_elements (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  canvas_id INT NOT NULL,
+  type ENUM('door','window','stairs','elevator') NOT NULL,
+  x DOUBLE NOT NULL,
+  y DOUBLE NOT NULL,
+  width DOUBLE NOT NULL DEFAULT 1.0,
+  height DOUBLE NOT NULL DEFAULT 2.1,
+  rotation DOUBLE NOT NULL DEFAULT 0,
+  wall_id INT NULL,
+  properties JSON NULL,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY (canvas_id) REFERENCES canvases(id) ON DELETE CASCADE,
+  FOREIGN KEY (wall_id) REFERENCES walls(id) ON DELETE SET NULL
 );
 
 CREATE TABLE IF NOT EXISTS canvas_elements (
@@ -82,4 +117,47 @@ CREATE TABLE IF NOT EXISTS canvas_elements (
   rotation DOUBLE DEFAULT 0,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT fk_elements_canvas FOREIGN KEY (canvas_id) REFERENCES canvases(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS calibration_sessions (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  session_id VARCHAR(64) NOT NULL UNIQUE,
+  status ENUM('active','completed','cancelled') NOT NULL DEFAULT 'active',
+  duration_minutes INT NOT NULL DEFAULT 5,
+  started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  stopped_at TIMESTAMP NULL
+);
+
+CREATE TABLE IF NOT EXISTS calibrations (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  node_id INT NOT NULL,
+  session_id VARCHAR(64) NOT NULL,
+  temperature_c_offset DOUBLE DEFAULT 0,
+  humidity_pct_offset DOUBLE DEFAULT 0,
+  pressure_hpa_offset DOUBLE DEFAULT 0,
+  eco2_ppm_offset INT DEFAULT 0,
+  tvoc_ppb_offset INT DEFAULT 0,
+  pm25_ugm3_offset DOUBLE DEFAULT 0,
+  sample_count INT DEFAULT 0,
+  calibrated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT fk_calibrations_node FOREIGN KEY (node_id) REFERENCES nodes(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS firmware_versions (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  version VARCHAR(32) NOT NULL UNIQUE,
+  filename VARCHAR(255) NOT NULL,
+  filesize INT NOT NULL,
+  notes TEXT NULL,
+  is_active TINYINT(1) NOT NULL DEFAULT 0,
+  uploaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS firmware_node_targets (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  firmware_id INT NOT NULL,
+  device_id VARCHAR(64) NOT NULL,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY uq_device_target (device_id),
+  CONSTRAINT fk_fnt_firmware FOREIGN KEY (firmware_id) REFERENCES firmware_versions(id) ON DELETE CASCADE
 );

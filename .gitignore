@@ -13,3 +13,9 @@ Thumbs.db
 
 # Logs
 *.log
+
+# Firmware binaries
+firmware/*.bin
+
+# Uploaded files
+uploads/

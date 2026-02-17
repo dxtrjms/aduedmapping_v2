@@ -12,14 +12,23 @@ router.post("/", async (req, res) => {
     const [nrows] = await pool.query("SELECT id FROM nodes WHERE device_id=?", [deviceId]);
 
     let nodeId;
+    const fwVersion = payload.firmware_version || null;
+
     if (!nrows.length) {
       const [ins] = await pool.query(
-        "INSERT INTO nodes (device_id, name, is_active) VALUES (?,?,1)",
-        [deviceId, deviceId]
+        "INSERT INTO nodes (device_id, name, is_active, firmware_version, firmware_updated_at) VALUES (?,?,1,?,NOW())",
+        [deviceId, deviceId, fwVersion]
       );
       nodeId = ins.insertId;
     } else {
       nodeId = nrows[0].id;
+      // Update firmware version if reported
+      if (fwVersion) {
+        await pool.query(
+          "UPDATE nodes SET firmware_version=?, firmware_updated_at=NOW() WHERE id=?",
+          [fwVersion, nodeId]
+        );
+      }
     }
 
     await pool.query(

@@ -9,6 +9,9 @@ import {
   TableCellsIcon,
   CpuChipIcon,
   BuildingOffice2Icon,
+  CubeTransparentIcon,
+  AdjustmentsHorizontalIcon,
+  ArrowPathIcon,
   ArrowRightStartOnRectangleIcon,
   SunIcon,
   MoonIcon,
@@ -19,6 +22,9 @@ const navItems = [
   { to: "/data", label: "Data Table", icon: TableCellsIcon },
   { to: "/nodes", label: "Nodes", icon: CpuChipIcon },
   { to: "/digital-twin", label: "Digital Twin", icon: BuildingOffice2Icon },
+  { to: "/digital-twin-3d", label: "3D Editor", icon: CubeTransparentIcon },
+  { to: "/calibration", label: "Calibration", icon: AdjustmentsHorizontalIcon },
+  { to: "/firmware", label: "Firmware", icon: ArrowPathIcon },
 ];
 
 function SidebarContent({ onNavigate }) {

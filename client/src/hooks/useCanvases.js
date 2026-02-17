@@ -38,5 +38,17 @@ export function useCanvases() {
     setCanvases((prev) => prev.filter((c) => c.id !== id));
   };
 
-  return { canvases, loading, error, refetch: fetch_, create, update, remove };
+  const reorder = async (order) => {
+    const data = await api.put("/api/canvases/reorder", { order });
+    setCanvases(data.canvases);
+    return data.canvases;
+  };
+
+  const copy = async (id) => {
+    const data = await api.post(`/api/canvases/${id}/copy`);
+    setCanvases((prev) => [...prev, data.canvas]);
+    return data.canvas;
+  };
+
+  return { canvases, loading, error, refetch: fetch_, create, update, remove, reorder, copy };
 }

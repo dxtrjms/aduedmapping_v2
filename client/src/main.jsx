@@ -10,6 +10,9 @@ import DashboardPage from "./pages/DashboardPage";
 import DataTablePage from "./pages/DataTablePage";
 import NodesPage from "./pages/NodesPage";
 import DigitalTwinPage from "./pages/DigitalTwinPage";
+import DigitalTwin3DPage from "./pages/DigitalTwin3DPage";
+import CalibrationPage from "./pages/CalibrationPage";
+import FirmwarePage from "./pages/FirmwarePage";
 import "./index.css";
 
 createRoot(document.getElementById("root")).render(
@@ -24,6 +27,9 @@ createRoot(document.getElementById("root")).render(
             <Route path="data" element={<DataTablePage />} />
             <Route path="nodes" element={<NodesPage />} />
             <Route path="digital-twin" element={<DigitalTwinPage />} />
+            <Route path="digital-twin-3d" element={<DigitalTwin3DPage />} />
+            <Route path="calibration" element={<CalibrationPage />} />
+            <Route path="firmware" element={<FirmwarePage />} />
           </Route>
         </Routes>
       </BrowserRouter>

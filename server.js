@@ -26,6 +26,10 @@ app.use("/api/nodes", require("./routes/nodes"));
 app.use("/api/readings", require("./routes/readings"));
 app.use("/api/walls", require("./routes/walls"));
 app.use("/api/canvases", require("./routes/canvases"));
+app.use("/api/rooms", require("./routes/rooms"));
+app.use("/api/building-elements", require("./routes/building-elements"));
+app.use("/api/calibration", require("./routes/calibration"));
+app.use("/api/firmware", require("./routes/firmware"));
 app.use("/api", require("./routes/canvas-elements"));
 
 // ===== Serve React SPA =====

@@ -9,6 +9,72 @@ import { useTheme } from "../../hooks/useTheme";
 
 const ROTATE_HANDLE_DIST = 20; // pixels from center
 
+// Arc sampling: compute arc through 3 points into line segments
+function sampleArc2D(p1, p2, p3, segments = 32) {
+  const ax = p1.x, ay = p1.y, bx = p2.x, by = p2.y, cx = p3.x, cy = p3.y;
+  const d = 2 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
+  if (Math.abs(d) < 1e-10) return [p1, p2, p3];
+  const ux = ((ax * ax + ay * ay) * (by - cy) + (bx * bx + by * by) * (cy - ay) + (cx * cx + cy * cy) * (ay - by)) / d;
+  const uy = ((ax * ax + ay * ay) * (cx - bx) + (bx * bx + by * by) * (ax - cx) + (cx * cx + cy * cy) * (bx - ax)) / d;
+  const r = Math.sqrt((ax - ux) ** 2 + (ay - uy) ** 2);
+  let a1 = Math.atan2(ay - uy, ax - ux);
+  const a2 = Math.atan2(by - uy, bx - ux);
+  const a3 = Math.atan2(cy - uy, cx - ux);
+  let sweep = a3 - a1;
+  if (sweep > Math.PI) sweep -= 2 * Math.PI;
+  if (sweep < -Math.PI) sweep += 2 * Math.PI;
+  let mid = a2 - a1;
+  if (mid > Math.PI) mid -= 2 * Math.PI;
+  if (mid < -Math.PI) mid += 2 * Math.PI;
+  if ((sweep > 0 && mid < 0) || (sweep < 0 && mid > 0)) {
+    sweep = sweep > 0 ? sweep - 2 * Math.PI : sweep + 2 * Math.PI;
+  }
+  const pts = [];
+  for (let i = 0; i <= segments; i++) {
+    const t = i / segments;
+    const angle = a1 + sweep * t;
+    pts.push({ x: ux + r * Math.cos(angle), y: uy + r * Math.sin(angle) });
+  }
+  return pts;
+}
+
+// Bezier sampling
+function sampleBezier2D(points, segmentsPerCurve = 16) {
+  if (points.length < 2) return points;
+  const pts = [{ x: points[0].x, y: points[0].y }];
+  for (let i = 0; i < points.length - 1; i++) {
+    const p0 = points[i], p1 = points[i + 1];
+    const cp1x = p0.cp1x ?? (p0.x + (p1.x - p0.x) / 3);
+    const cp1y = p0.cp1y ?? (p0.y + (p1.y - p0.y) / 3);
+    const cp2x = p1.cp2x ?? (p0.x + 2 * (p1.x - p0.x) / 3);
+    const cp2y = p1.cp2y ?? (p0.y + 2 * (p1.y - p0.y) / 3);
+    for (let j = 1; j <= segmentsPerCurve; j++) {
+      const t = j / segmentsPerCurve;
+      const mt = 1 - t;
+      const x = mt * mt * mt * p0.x + 3 * mt * mt * t * cp1x + 3 * mt * t * t * cp2x + t * t * t * p1.x;
+      const y = mt * mt * mt * p0.y + 3 * mt * mt * t * cp1y + 3 * mt * t * t * cp2y + t * t * t * p1.y;
+      pts.push({ x, y });
+    }
+  }
+  return pts;
+}
+
+// Distance from point to polyline (array of segments)
+function distToPolyline(mx, my, pts) {
+  let minD = Infinity;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const dx = pts[i + 1].x - pts[i].x, dy = pts[i + 1].y - pts[i].y;
+    const len2 = dx * dx + dy * dy;
+    if (len2 === 0) continue;
+    let t = ((mx - pts[i].x) * dx + (my - pts[i].y) * dy) / len2;
+    t = Math.max(0, Math.min(1, t));
+    const px = pts[i].x + t * dx, py = pts[i].y + t * dy;
+    const d = Math.sqrt((mx - px) ** 2 + (my - py) ** 2);
+    if (d < minD) minD = d;
+  }
+  return minD;
+}
+
 export default function FloorCanvas({
   nodes,
   walls,
@@ -44,6 +110,7 @@ export default function FloorCanvas({
   wallFontSize = 0,
   heatmapConfig = {},
   onInspectResult,
+  wallSubMode = "line",
 }) {
   const containerRef = useRef(null);
   const canvasRef = useRef(null);
@@ -87,9 +154,16 @@ export default function FloorCanvas({
   // dragging: { type: "node"|"element"|"rotate"|"rotateWall"|"wall"|"pan", id, startX, startY, startRotation? }
   const [dragging, setDragging] = useState(null);
   const [wallStart, setWallStart] = useState(null);
+  const [wallDrawingPoints, setWallDrawingPoints] = useState([]); // multi-point wall drawing
   const [cursorPos, setCursorPos] = useState(null);
   const [shapeStart, setShapeStart] = useState(null);
   const [triPoints, setTriPoints] = useState([]);
+
+  // Clear multi-point wall drawing when mode or submode changes
+  useEffect(() => {
+    setWallDrawingPoints([]);
+    setWallStart(null);
+  }, [mode, wallSubMode]);
 
   // Inspect mode state
   const [inspectStart, setInspectStart] = useState(null);
@@ -390,43 +464,71 @@ export default function FloorCanvas({
         const isSelected = wall.id === selectedWallId;
         ctx.strokeStyle = isSelected ? colors.wallSelected : colors.wallDefault;
         ctx.lineWidth = isSelected ? 4 : 3;
-        ctx.beginPath();
-        ctx.moveTo(wall.x1 * sx, wall.y1 * sy);
-        ctx.lineTo(wall.x2 * sx, wall.y2 * sy);
-        ctx.stroke();
+        const wtype = wall.type || "line";
 
-        // Wall length label at midpoint
-        const dx = wall.x2 - wall.x1;
-        const dy = wall.y2 - wall.y1;
-        const len = Math.sqrt(dx * dx + dy * dy);
-        if (len > 0.5) {
-          const wmx = ((wall.x1 + wall.x2) / 2) * sx;
-          const wmy = ((wall.y1 + wall.y2) / 2) * sy;
-          const label = len.toFixed(1) + "m";
-          ctx.save();
-          ctx.font = `${effectiveWallFont}px sans-serif`;
-          ctx.fillStyle = colors.wallLabelBg;
-          const tm = ctx.measureText(label);
-          ctx.fillRect(wmx - tm.width / 2 - 2, wmy - 6, tm.width + 4, 12);
-          ctx.fillStyle = isSelected ? colors.wallLabelSelected : colors.wallLabelText;
-          ctx.textAlign = "center";
-          ctx.fillText(label, wmx, wmy + 4);
-          ctx.textAlign = "start";
-          ctx.restore();
-        }
+        if (wtype === "line" || !wall.points) {
+          ctx.beginPath();
+          ctx.moveTo(wall.x1 * sx, wall.y1 * sy);
+          ctx.lineTo(wall.x2 * sx, wall.y2 * sy);
+          ctx.stroke();
 
-        // Rotation handle at endpoint 2 when selected
-        if (isSelected) {
-          ctx.save();
-          const hx = wall.x2 * sx;
-          const hy = wall.y2 * sy;
-          drawRotateHandle(ctx, hx, hy);
-          ctx.restore();
+          // Wall length label at midpoint
+          const dx = wall.x2 - wall.x1;
+          const dy = wall.y2 - wall.y1;
+          const len = Math.sqrt(dx * dx + dy * dy);
+          if (len > 0.5) {
+            const wmx = ((wall.x1 + wall.x2) / 2) * sx;
+            const wmy = ((wall.y1 + wall.y2) / 2) * sy;
+            const label = len.toFixed(1) + "m";
+            ctx.save();
+            ctx.font = `${effectiveWallFont}px sans-serif`;
+            ctx.fillStyle = colors.wallLabelBg;
+            const tm = ctx.measureText(label);
+            ctx.fillRect(wmx - tm.width / 2 - 2, wmy - 6, tm.width + 4, 12);
+            ctx.fillStyle = isSelected ? colors.wallLabelSelected : colors.wallLabelText;
+            ctx.textAlign = "center";
+            ctx.fillText(label, wmx, wmy + 4);
+            ctx.textAlign = "start";
+            ctx.restore();
+          }
+
+          if (isSelected) {
+            ctx.save();
+            drawRotateHandle(ctx, wall.x2 * sx, wall.y2 * sy);
+            ctx.restore();
+          }
+        } else if (wtype === "polyline" || wtype === "polygon") {
+          const pts = wall.points;
+          if (pts.length >= 2) {
+            ctx.beginPath();
+            ctx.moveTo(pts[0].x * sx, pts[0].y * sy);
+            for (let i = 1; i < pts.length; i++) {
+              ctx.lineTo(pts[i].x * sx, pts[i].y * sy);
+            }
+            if (wtype === "polygon") ctx.closePath();
+            ctx.stroke();
+          }
+        } else if (wtype === "arc" && wall.points?.length === 3) {
+          const arcPts = sampleArc2D(wall.points[0], wall.points[1], wall.points[2]);
+          ctx.beginPath();
+          ctx.moveTo(arcPts[0].x * sx, arcPts[0].y * sy);
+          for (let i = 1; i < arcPts.length; i++) {
+            ctx.lineTo(arcPts[i].x * sx, arcPts[i].y * sy);
+          }
+          ctx.stroke();
+        } else if (wtype === "bezier" && wall.points?.length >= 2) {
+          const bezPts = sampleBezier2D(wall.points);
+          ctx.beginPath();
+          ctx.moveTo(bezPts[0].x * sx, bezPts[0].y * sy);
+          for (let i = 1; i < bezPts.length; i++) {
+            ctx.lineTo(bezPts[i].x * sx, bezPts[i].y * sy);
+          }
+          ctx.stroke();
         }
       }
 
       // 6. Wall preview
-      if (wallStart && cursorPos) {
+      if (wallStart && cursorPos && wallSubMode === "line") {
         ctx.strokeStyle = colors.previewStroke; ctx.lineWidth = 2; ctx.setLineDash([6, 4]);
         ctx.beginPath();
         ctx.moveTo(wallStart.x * sx, wallStart.y * sy);
@@ -442,6 +544,57 @@ export default function FloorCanvas({
           ctx.fillStyle = colors.previewStroke; ctx.textAlign = "center";
           ctx.fillText(plen.toFixed(1) + "m", pmx, pmy - 6);
           ctx.textAlign = "start";
+        }
+      }
+
+      // 6b. Multi-point wall preview (polyline/polygon/arc/bezier)
+      if (wallDrawingPoints.length > 0 && cursorPos && mode === "wall" && wallSubMode !== "line") {
+        const allPts = [...wallDrawingPoints, cursorPos];
+        ctx.strokeStyle = colors.previewStroke; ctx.lineWidth = 2; ctx.setLineDash([6, 4]);
+
+        if (wallSubMode === "polyline" || wallSubMode === "polygon") {
+          ctx.beginPath();
+          ctx.moveTo(allPts[0].x * sx, allPts[0].y * sy);
+          for (let i = 1; i < allPts.length; i++) {
+            ctx.lineTo(allPts[i].x * sx, allPts[i].y * sy);
+          }
+          if (wallSubMode === "polygon" && allPts.length > 2) {
+            ctx.lineTo(allPts[0].x * sx, allPts[0].y * sy);
+          }
+          ctx.stroke();
+        } else if (wallSubMode === "arc") {
+          if (allPts.length >= 3) {
+            const arcPts = sampleArc2D(allPts[0], allPts[1], allPts[2]);
+            ctx.beginPath();
+            ctx.moveTo(arcPts[0].x * sx, arcPts[0].y * sy);
+            for (let i = 1; i < arcPts.length; i++) {
+              ctx.lineTo(arcPts[i].x * sx, arcPts[i].y * sy);
+            }
+            ctx.stroke();
+          } else {
+            ctx.beginPath();
+            ctx.moveTo(allPts[0].x * sx, allPts[0].y * sy);
+            for (let i = 1; i < allPts.length; i++) {
+              ctx.lineTo(allPts[i].x * sx, allPts[i].y * sy);
+            }
+            ctx.stroke();
+          }
+        } else if (wallSubMode === "bezier") {
+          ctx.beginPath();
+          ctx.moveTo(allPts[0].x * sx, allPts[0].y * sy);
+          for (let i = 1; i < allPts.length; i++) {
+            ctx.lineTo(allPts[i].x * sx, allPts[i].y * sy);
+          }
+          ctx.stroke();
+        }
+        ctx.setLineDash([]);
+
+        // Draw point markers
+        for (const pt of wallDrawingPoints) {
+          ctx.fillStyle = "#3b82f6";
+          ctx.beginPath();
+          ctx.arc(pt.x * sx, pt.y * sy, 4, 0, Math.PI * 2);
+          ctx.fill();
         }
       }
 
@@ -573,7 +726,7 @@ export default function FloorCanvas({
 
     animFrameRef.current = requestAnimationFrame(draw);
     return () => { if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current); };
-  }, [nodes, walls, sensorKey, selectedNodeId, selectedWallId, selectedElementId, mode, placingNodeId, dragging, wallStart, cursorPos, shapeStart, triPoints, elements, floorWidth, floorHeight, fillColor, strokeColor, zoom, panOffset, showNodeNames, wallFontSize, heatmapConfig, inspectRect, colors, dark]);
+  }, [nodes, walls, sensorKey, selectedNodeId, selectedWallId, selectedElementId, mode, placingNodeId, dragging, wallStart, wallDrawingPoints, wallSubMode, cursorPos, shapeStart, triPoints, elements, floorWidth, floorHeight, fillColor, strokeColor, zoom, panOffset, showNodeNames, wallFontSize, heatmapConfig, inspectRect, colors, dark]);
 
   // --- Hit detection ---
 
@@ -592,13 +745,28 @@ export default function FloorCanvas({
     const hitDist = 4;
     let closest = null, closestDist = Infinity;
     for (const w of walls) {
-      const dx = w.x2 - w.x1, dy = w.y2 - w.y1;
-      const len2 = dx * dx + dy * dy;
-      if (len2 === 0) continue;
-      let t = ((mx - w.x1) * dx + (my - w.y1) * dy) / len2;
-      t = Math.max(0, Math.min(1, t));
-      const px = w.x1 + t * dx, py = w.y1 + t * dy;
-      const d = Math.sqrt((mx - px) ** 2 + (my - py) ** 2);
+      const wtype = w.type || "line";
+      let d;
+      if (wtype === "line" || !w.points) {
+        const dx = w.x2 - w.x1, dy = w.y2 - w.y1;
+        const len2 = dx * dx + dy * dy;
+        if (len2 === 0) continue;
+        let t = ((mx - w.x1) * dx + (my - w.y1) * dy) / len2;
+        t = Math.max(0, Math.min(1, t));
+        const px = w.x1 + t * dx, py = w.y1 + t * dy;
+        d = Math.sqrt((mx - px) ** 2 + (my - py) ** 2);
+      } else if (wtype === "polyline" || wtype === "polygon") {
+        const pts = wtype === "polygon" ? [...w.points, w.points[0]] : w.points;
+        d = distToPolyline(mx, my, pts);
+      } else if (wtype === "arc" && w.points?.length === 3) {
+        const arcPts = sampleArc2D(w.points[0], w.points[1], w.points[2]);
+        d = distToPolyline(mx, my, arcPts);
+      } else if (wtype === "bezier" && w.points?.length >= 2) {
+        const bezPts = sampleBezier2D(w.points);
+        d = distToPolyline(mx, my, bezPts);
+      } else {
+        continue;
+      }
       if (d < hitDist && d < closestDist) { closest = w; closestDist = d; }
     }
     return closest;
@@ -770,11 +938,26 @@ export default function FloorCanvas({
     } else if (locked) {
       return;
     } else if (mode === "wall") {
-      if (!wallStart) {
-        setWallStart({ x: pt.x, y: pt.y });
-      } else {
-        onCreateWall({ x1: wallStart.x, y1: wallStart.y, x2: pt.x, y2: pt.y });
-        setWallStart(null);
+      if (wallSubMode === "line") {
+        if (!wallStart) {
+          setWallStart({ x: pt.x, y: pt.y });
+        } else {
+          onCreateWall({ x1: wallStart.x, y1: wallStart.y, x2: pt.x, y2: pt.y });
+          setWallStart(null);
+        }
+      } else if (wallSubMode === "polyline" || wallSubMode === "polygon" || wallSubMode === "bezier") {
+        setWallDrawingPoints((prev) => [...prev, { x: pt.x, y: pt.y }]);
+      } else if (wallSubMode === "arc") {
+        if (wallDrawingPoints.length < 2) {
+          setWallDrawingPoints((prev) => [...prev, { x: pt.x, y: pt.y }]);
+        } else {
+          // 3rd point: create arc
+          onCreateWall({
+            type: "arc",
+            points: [wallDrawingPoints[0], wallDrawingPoints[1], { x: pt.x, y: pt.y }],
+          });
+          setWallDrawingPoints([]);
+        }
       }
     } else if (mode === "place" && placingNodeId) {
       onPlaceNode(placingNodeId, pt.x, pt.y);
@@ -978,17 +1161,44 @@ export default function FloorCanvas({
     }
   }, [dragging, nodes, elements, walls, onMoveNode, onMoveElement, onRotateElement, onUpdateWall, shapeStart, cursorPos, mode, onCreateElement, fillColor, strokeColor, inspectStart, inspectRect, sensorKey, onInspectResult]);
 
-  // Escape to cancel
+  // Complete multi-point wall drawing
+  const completeWallDrawing = useCallback(() => {
+    if (wallDrawingPoints.length < 2) return;
+    if (wallSubMode === "polyline" && wallDrawingPoints.length >= 2) {
+      onCreateWall({ type: "polyline", points: wallDrawingPoints.map((p) => ({ x: p.x, y: p.y })) });
+      setWallDrawingPoints([]);
+    } else if (wallSubMode === "polygon" && wallDrawingPoints.length >= 3) {
+      onCreateWall({ type: "polygon", points: wallDrawingPoints.map((p) => ({ x: p.x, y: p.y })) });
+      setWallDrawingPoints([]);
+    } else if (wallSubMode === "bezier" && wallDrawingPoints.length >= 2) {
+      onCreateWall({ type: "bezier", points: wallDrawingPoints.map((p) => ({ x: p.x, y: p.y })) });
+      setWallDrawingPoints([]);
+    }
+  }, [wallDrawingPoints, wallSubMode, onCreateWall]);
+
+  const handleDoubleClick = useCallback((e) => {
+    if (mode === "wall" && wallSubMode !== "line" && wallSubMode !== "arc") {
+      completeWallDrawing();
+    }
+  }, [mode, wallSubMode, completeWallDrawing]);
+
+  // Escape to cancel, Enter to complete
   useEffect(() => {
     const handleKey = (e) => {
       if (e.key === "Escape") {
         setWallStart(null); setShapeStart(null); setTriPoints([]);
+        setWallDrawingPoints([]);
         setInspectStart(null); setInspectRect(null);
+      }
+      if (e.key === "Enter" && mode === "wall" && wallSubMode !== "line" && wallSubMode !== "arc") {
+        if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") return;
+        e.preventDefault();
+        completeWallDrawing();
       }
     };
     window.addEventListener("keydown", handleKey);
     return () => window.removeEventListener("keydown", handleKey);
-  }, []);
+  }, [mode, wallSubMode, completeWallDrawing]);
 
   // Attach wheel listener with passive: false for preventDefault
   useEffect(() => {
@@ -1006,6 +1216,7 @@ export default function FloorCanvas({
         onMouseDown={handleMouseDown}
         onMouseMove={handleMouseMove}
         onMouseUp={handleMouseUp}
+        onDoubleClick={handleDoubleClick}
         onMouseLeave={() => {
           setCursorPos(null);
           if (dragging) handleMouseUp();

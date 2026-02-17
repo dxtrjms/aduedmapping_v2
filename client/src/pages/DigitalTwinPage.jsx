@@ -68,6 +68,9 @@ export default function DigitalTwinPage() {
   // Wall font size (0 = auto)
   const [wallFontSize, setWallFontSize] = useState(0);
 
+  // Wall sub-mode for polygon/polyline/arc/bezier
+  const [wallSubMode, setWallSubMode] = useState("line");
+
   // Fullscreen
   const [isFullscreen, setIsFullscreen] = useState(false);
   const fullscreenRef = useRef(null);
@@ -350,6 +353,8 @@ export default function DigitalTwinPage() {
           onToggleNodeNames={() => setShowNodeNames((v) => !v)}
           wallFontSize={wallFontSize}
           onWallFontSizeChange={setWallFontSize}
+          wallSubMode={wallSubMode}
+          onWallSubModeChange={setWallSubMode}
           isFullscreen={isFullscreen}
           onToggleFullscreen={handleToggleFullscreen}
         />
@@ -403,6 +408,7 @@ export default function DigitalTwinPage() {
             wallFontSize={wallFontSize}
             heatmapConfig={heatmapConfig}
             onInspectResult={setInspectResult}
+            wallSubMode={wallSubMode}
           />
           {/* Zoom controls */}
           <div className="flex items-center gap-1 mt-1">

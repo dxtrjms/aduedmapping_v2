@@ -1,0 +1,288 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <WiFi.h>        // kept OPTIONAL (set USE_WIFI false to fully disable)
+#include <esp_sleep.h>
+#include <math.h>
+
+#include "batt.h"
+#include "bme.h"
+#include "sgp.h"
+#include "pm.h"
+#include "display.h"   // still included; OLED calls are compile-guarded
+
+/************** USER CONFIG **************/
+#define WIFI_SSID       "CPE_DEPT"
+#define WIFI_PASS       "AdUcp3@2024"
+
+#define DEVICE_ID       "device-node-02"
+
+#define SEND_INTERVAL_MS 600000ULL   // deep sleep interval (10 min)
+#define WARMUP_MS         30000UL    // sensor stabilize window (30s)
+
+// Pins
+#define I2C_SDA        21
+#define I2C_SCL        22
+#define PM_RX_PIN      16
+#define PM_TX_PIN      17
+#define BATT_ADC_PIN   35
+
+// MASTER SWITCHES
+#define USE_OLED       true    // set false to disable ANY oled code
+#define USE_WIFI       false   // set true only if you want WiFi for debug/testing
+/*****************************************/
+
+// health flags
+bool bme_ok = false;
+bool sgp_ok = false;
+bool pm_ok  = false;
+
+// cached readings
+float    g_batt_v     = 0.0f;
+int      g_batt_pct   = 0;
+
+float    g_temp_c     = NAN;
+float    g_hum_pct    = NAN;
+float    g_press_hpa  = NAN;
+
+uint16_t g_eco2_ppm   = 0;
+uint16_t g_tvoc_ppb   = 0;
+
+float    g_pm25_ugm3  = -1.0f;
+
+
+// -------- WiFi helpers (OPTIONAL) --------
+bool wifi_is_ok() {
+#if USE_WIFI
+  return (WiFi.status() == WL_CONNECTED);
+#else
+  return false;
+#endif
+}
+
+void connectWifiBlocking() {
+#if USE_WIFI
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+
+  Serial.print("[WiFi] Connecting");
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println(" connected!");
+  Serial.print("[WiFi] IP: ");
+  Serial.println(WiFi.localIP());
+#else
+  // WiFi disabled
+#endif
+}
+
+void shutdownWifiRadio() {
+#if USE_WIFI
+  if (WiFi.status() == WL_CONNECTED) {
+    WiFi.disconnect(true, true);
+  }
+  WiFi.mode(WIFI_OFF);
+#else
+  // WiFi disabled
+#endif
+}
+
+
+// -------- Read sensors (guarded) --------
+void readSensorsOnce() {
+  // Battery (always safe)
+  g_batt_v   = batt_read_voltage();
+  g_batt_pct = batt_percent(g_batt_v);
+
+  // BME280 I2C
+  if (bme_ok) {
+    float T, RH, P;
+    if (bme_read(T, RH, P)) {
+      g_temp_c     = T;
+      g_hum_pct    = RH;
+      g_press_hpa  = P;
+    } else {
+      g_temp_c     = NAN;
+      g_hum_pct    = NAN;
+      g_press_hpa  = NAN;
+    }
+  } else {
+    g_temp_c     = NAN;
+    g_hum_pct    = NAN;
+    g_press_hpa  = NAN;
+  }
+
+  // SGP30 I2C
+  if (sgp_ok) {
+    uint16_t eco2, tvoc;
+    if (sgp_read(eco2, tvoc, g_temp_c, g_hum_pct)) {
+      g_eco2_ppm = eco2;
+      g_tvoc_ppb = tvoc;
+    } else {
+      g_eco2_ppm = 0;
+      g_tvoc_ppb = 0;
+    }
+  } else {
+    g_eco2_ppm = 0;
+    g_tvoc_ppb = 0;
+  }
+
+  // PM2.5 UART
+  if (pm_ok) {
+    float pm25_val;
+    if (pm_read(pm25_val)) {
+      g_pm25_ugm3 = pm25_val;
+    } else {
+      g_pm25_ugm3 = -1.0f;
+    }
+  } else {
+    g_pm25_ugm3 = -1.0f;
+  }
+}
+
+
+// -------- Conditionally draw OLED --------
+void drawOLED_ifEnabled() {
+#if USE_OLED
+  display_update(
+    g_batt_pct,
+    g_batt_v,
+    g_temp_c,
+    g_hum_pct,
+    g_press_hpa,
+    g_eco2_ppm,
+    g_tvoc_ppb,
+    g_pm25_ugm3,
+    wifi_is_ok()
+  );
+#endif
+}
+
+
+// -------- Build JSON (LOCAL PRINT ONLY) --------
+String buildPayloadJSON() {
+  String json = "{";
+
+  json += "\"device_id\":\"" + String(DEVICE_ID) + "\",";
+  json += "\"battery_pct\":" + String(g_batt_pct) + ",";
+  json += "\"battery_v\":"   + String(g_batt_v, 2) + ",";
+
+  if (!isnan(g_temp_c))    json += "\"temperature_c\":" + String(g_temp_c, 2) + ","; else json += "\"temperature_c\":null,";
+  if (!isnan(g_hum_pct))   json += "\"humidity_pct\":"  + String(g_hum_pct, 2) + ","; else json += "\"humidity_pct\":null,";
+  if (!isnan(g_press_hpa)) json += "\"pressure_hpa\":"  + String(g_press_hpa, 2) + ","; else json += "\"pressure_hpa\":null,";
+
+  json += "\"eco2_ppm\":" + String(g_eco2_ppm) + ",";
+  json += "\"tvoc_ppb\":" + String(g_tvoc_ppb) + ",";
+
+  if (g_pm25_ugm3 >= 0.0f)
+    json += "\"pm25_ugm3\":" + String(g_pm25_ugm3, 2);
+  else
+    json += "\"pm25_ugm3\":null";
+
+  json += "}";
+  return json;
+}
+
+
+// -------- Local logging --------
+void printLocalReadings() {
+  Serial.println("--------------------------------------------------");
+  Serial.print("[DEVICE] "); Serial.println(DEVICE_ID);
+
+  Serial.print("[BATT]  "); Serial.print(g_batt_v, 2); Serial.print(" V, ");
+  Serial.print(g_batt_pct); Serial.println(" %");
+
+  Serial.print("[BME]   T=");
+  if (isnan(g_temp_c)) Serial.print("null"); else Serial.print(g_temp_c, 2);
+  Serial.print(" C, RH=");
+  if (isnan(g_hum_pct)) Serial.print("null"); else Serial.print(g_hum_pct, 2);
+  Serial.print(" %, P=");
+  if (isnan(g_press_hpa)) Serial.print("null"); else Serial.print(g_press_hpa, 2);
+  Serial.println(" hPa");
+
+  Serial.print("[SGP]   eCO2="); Serial.print(g_eco2_ppm);
+  Serial.print(" ppm, TVOC="); Serial.print(g_tvoc_ppb);
+  Serial.println(" ppb");
+
+  Serial.print("[PM2.5] ");
+  if (g_pm25_ugm3 < 0) Serial.println("null");
+  else { Serial.print(g_pm25_ugm3, 2); Serial.println(" ug/m3"); }
+
+  Serial.println("[JSON] " + buildPayloadJSON());
+  Serial.println("--------------------------------------------------");
+}
+
+
+// -------- Deep sleep --------
+void deepSleepNow() {
+  Serial.println("[POWER] Deep sleep start");
+
+  shutdownWifiRadio();
+
+  uint64_t us = SEND_INTERVAL_MS * 1000ULL;
+  esp_sleep_enable_timer_wakeup(us);
+  esp_deep_sleep_start();
+}
+
+
+// -------- setup(): one duty-cycle --------
+void setup() {
+  Serial.begin(115200);
+  delay(200);
+
+  // Bring up I2C for sensors (and maybe OLED)
+  Wire.begin(I2C_SDA, I2C_SCL);
+
+  // Battery monitor init
+  batt_init(BATT_ADC_PIN, 68000.0f, 15000.0f, 6.60f, 8.40f);
+
+  // Init sensors -------------------------------------------------
+  bme_ok = bme_init();
+  Serial.println(bme_ok ? "[BME280] init OK" : "[BME280] init FAILED / not present");
+
+  sgp_ok = sgp_init();
+  Serial.println(sgp_ok ? "[SGP30] init OK" : "[SGP30] init FAILED / not present");
+
+  pm_ok = pm_init(Serial2, PM_RX_PIN, PM_TX_PIN);
+  Serial.println(pm_ok ? "[PM2.5] init OK" : "[PM2.5] init FAILED / not present");
+
+#if USE_OLED
+  if (display_init()) {
+    Serial.println("[OLED] init OK");
+  } else {
+    Serial.println("[OLED] init FAILED (but USE_OLED=true)");
+  }
+#endif
+
+  // OPTIONAL WiFi (debug only)
+#if USE_WIFI
+  Serial.println("[NET] (Optional) Connecting WiFi...");
+  connectWifiBlocking();
+#endif
+
+  // Warmup period
+  Serial.println("[WARMUP] Stabilizing sensors...");
+  unsigned long t0 = millis();
+  while (millis() - t0 < WARMUP_MS) {
+    readSensorsOnce();
+    drawOLED_ifEnabled();
+    printLocalReadings();
+    delay(5000);
+  }
+
+  // Final snapshot
+  Serial.println("[READ] Final sensor snapshot...");
+  readSensorsOnce();
+  drawOLED_ifEnabled();
+  printLocalReadings();
+
+  // No send; just sleep
+  Serial.println("[DONE] Local test complete. Sleeping now.");
+  delay(500);
+  deepSleepNow();
+}
+
+void loop() {
+  //deepSleepNow();
+}

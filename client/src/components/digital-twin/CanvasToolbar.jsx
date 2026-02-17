@@ -69,6 +69,14 @@ const toolGroups = [
   },
 ];
 
+const WALL_SUB_MODES = [
+  { id: "line", label: "Line" },
+  { id: "polyline", label: "Polyline" },
+  { id: "polygon", label: "Polygon" },
+  { id: "arc", label: "Arc" },
+  { id: "bezier", label: "Bezier" },
+];
+
 export default function CanvasToolbar({
   mode, onModeChange, onDeleteSelected, hasSelection, isNodeSelected,
   fillColor, strokeColor, onFillColorChange, onStrokeColorChange,
@@ -76,6 +84,7 @@ export default function CanvasToolbar({
   locked, onToggleLock,
   showNodeNames, onToggleNodeNames,
   wallFontSize, onWallFontSizeChange,
+  wallSubMode, onWallSubModeChange,
   isFullscreen, onToggleFullscreen,
 }) {
   const showColorPickers = ["rect", "circle", "triangle", "text", "icon"].includes(mode);
@@ -121,6 +130,27 @@ export default function CanvasToolbar({
           <div className="w-px h-5 bg-gray-200 dark:bg-gray-600 mx-0.5" />
         </div>
       ))}
+
+      {/* Wall sub-mode */}
+      {mode === "wall" && (
+        <div className="flex items-center gap-0.5">
+          {WALL_SUB_MODES.map((sub) => (
+            <button
+              key={sub.id}
+              onClick={() => onWallSubModeChange?.(sub.id)}
+              className={`px-1.5 py-1 rounded text-[10px] font-medium transition-colors ${
+                wallSubMode === sub.id
+                  ? "bg-blue-100 text-blue-700 dark:bg-blue-900 dark:text-blue-300"
+                  : "text-gray-500 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-700"
+              }`}
+              title={sub.label}
+            >
+              {sub.label}
+            </button>
+          ))}
+          <div className="w-px h-5 bg-gray-200 dark:bg-gray-600 mx-0.5" />
+        </div>
+      )}
 
       {/* Labels toggle */}
       <button
